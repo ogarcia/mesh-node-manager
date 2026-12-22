@@ -16,7 +16,7 @@
 [![MeshCore companion protocol](https://img.shields.io/badge/MeshCore-companion%20protocol-e15a50?style=for-the-badge)](https://meshcore.io)
 [![English · Español](https://img.shields.io/badge/speaks-English%20%C2%B7%20Espa%C3%B1ol-4a5568?style=for-the-badge)](#translations)
 
-[Installation](#installation) · [Usage](#usage) · [Cleaning](#cleaning) · [The two networks](#the-two-networks) · [Development](#development)
+[Installation](#installation) · [Usage](#usage) · [Environment](#environment-variables) · [Cleaning](#cleaning) · [The two networks](#the-two-networks) · [Development](#development)
 
 </div>
 
@@ -133,6 +133,36 @@ RP2040).
 It also works through [Tastic Splitter](https://github.com/ogarcia/tasticsplitter)
 and [Core Splitter](https://github.com/ogarcia/coresplitter), which let
 several clients share a radio.
+
+### Environment variables
+
+To avoid giving the connection each time, set it in the environment:
+
+| Variable | Same as | Example |
+|----------|---------|---------|
+| `MESH_NODE_MANAGER_SERIAL` | `--serial` | `/dev/ttyUSB0` |
+| `MESH_NODE_MANAGER_TCP` | `--tcp` | `192.168.1.10:5050` |
+| `MESH_NODE_MANAGER_MESH` | `--mesh` | `meshcore` |
+
+```bash
+export MESH_NODE_MANAGER_TCP=192.168.1.10:5050
+mesh-node-manager list
+```
+
+Options always win: with `--serial` or `--tcp`, neither of the first two
+variables counts. Without those options, only one of the two may be set. An
+empty variable is the same as none. No variable can skip the confirmation
+before removing nodes: that takes `--yes`.
+
+These common ones are followed too:
+
+| Variable | Effect |
+|----------|--------|
+| `LC_ALL`, `LC_MESSAGES`, `LANG` | Language of the messages: the first one set, in that order. |
+| `TZ` | Time zone of the dates, instead of the system's. |
+| `NO_COLOR` | No colors, if not empty. |
+| `CLICOLOR_FORCE` | Colors even when the output is not a terminal, if not empty. `NO_COLOR` wins. |
+| `TERM` | No colors if it is `dumb`. |
 
 ### Selecting by type
 

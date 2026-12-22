@@ -5,11 +5,19 @@
 
 use std::time::Duration;
 
-use clap::{ArgAction, Args, Command, CommandFactory, FromArgMatches, Parser, Subcommand};
+use clap::error::ErrorKind;
+use clap::{
+    ArgAction, Args, Command, CommandFactory, FromArgMatches, Parser, Subcommand, ValueEnum,
+};
 
 use crate::device::Target;
 use crate::fl;
 use crate::nodes::{Filter, Mesh, NodeRef, NodeType, SortKey};
+
+/// Environment variables that say what the connection options do not.
+const ENV_SERIAL: &str = "MESH_NODE_MANAGER_SERIAL";
+const ENV_TCP: &str = "MESH_NODE_MANAGER_TCP";
+const ENV_MESH: &str = "MESH_NODE_MANAGER_MESH";
 
 #[derive(Parser, Debug)]
 #[command(name = "mesh-node-manager", version)]
@@ -188,15 +196,45 @@ impl Cli {
         }
     }
 
+    /// Fill in from the environment what the command line leaves out.
+    ///
+    /// clap could read the variables itself, but it would take one of them
+    /// and the opposite option for a conflict, when the option has to win.
+    fn with_env(mut self, var: impl Fn(&str) -> Option<String>) -> Result<Self, String> {
+        let var = |name| var(name).filter(|value| !value.trim().is_empty());
+        if self.serial.is_none() && self.tcp.is_none() {
+            self.serial = var(ENV_SERIAL);
+            self.tcp = var(ENV_TCP)
+                .map(|host| parse_host(&host).map_err(|e| format!("{ENV_TCP}: {e}")))
+                .transpose()?;
+            if self.serial.is_some() && self.tcp.is_some() {
+                return Err(fl!("error-env-both", serial = ENV_SERIAL, tcp = ENV_TCP));
+            }
+        }
+        if self.mesh.is_none() {
+            self.mesh = var(ENV_MESH)
+                .map(|mesh| {
+                    Mesh::from_str(mesh.trim(), true)
+                        .map_err(|_| format!("{ENV_MESH}: {}", fl!("error-mesh", value = mesh)))
+                })
+                .transpose()?;
+        }
+        Ok(self)
+    }
+
     pub fn action(&self) -> Cmd {
         self.command.clone().unwrap_or_default()
     }
 }
 
-/// Parse the process arguments, exiting with a usage error if they are invalid.
+/// Parse the process arguments and environment, exiting with a usage error if
+/// they are invalid.
 pub fn parse() -> Cli {
     let matches = command().get_matches();
-    Cli::from_arg_matches(&matches).unwrap_or_else(|e| e.exit())
+    Cli::from_arg_matches(&matches)
+        .unwrap_or_else(|e| e.exit())
+        .with_env(|name| std::env::var(name).ok())
+        .unwrap_or_else(|e| command().error(ErrorKind::ValueValidation, e).exit())
 }
 
 /// The clap command with translated help texts.
@@ -241,14 +279,15 @@ fn localize(cmd: Command) -> Command {
 /// Translated help text and section heading of an argument.
 fn arg_help(id: &str) -> Option<(String, String)> {
     let connection = fl!("heading-connection");
+    let with_env = |help, name| format!("{help} [env: {name}]");
     let selection = fl!("heading-selection");
     let output = fl!("heading-output");
     let action = fl!("heading-action");
     let arguments = fl!("heading-arguments");
     Some(match id {
-        "serial" => (fl!("help-serial"), connection),
-        "tcp" => (fl!("help-tcp"), connection),
-        "mesh" => (fl!("help-mesh"), connection),
+        "serial" => (with_env(fl!("help-serial"), ENV_SERIAL), connection),
+        "tcp" => (with_env(fl!("help-tcp"), ENV_TCP), connection),
+        "mesh" => (with_env(fl!("help-mesh"), ENV_MESH), connection),
         "types" => (fl!("help-type"), selection),
         "verbose" => (fl!("help-verbose"), output),
         "help" => (fl!("help-help"), output),
@@ -334,7 +373,6 @@ fn parse_node(value: &str) -> Result<NodeRef, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use clap::error::ErrorKind;
     use rstest::rstest;
 
     fn parse_from(args: &[&str]) -> Result<Cli, clap::Error> {
@@ -507,6 +545,46 @@ mod tests {
             Cmd::Clean(c) => c,
             other => panic!("expected clean, got {other:?}"),
         }
+    }
+
+    /// The command line `args` with the variables `env` set.
+    fn with_env(args: &[&str], env: &[(&str, &str)]) -> Result<Cli, String> {
+        parse_from(args).unwrap().with_env(|name| {
+            let found = env.iter().find(|(n, _)| *n == name);
+            found.map(|(_, value)| value.to_string())
+        })
+    }
+
+    #[rstest]
+    #[case::serial(&[], &[(ENV_SERIAL, "/dev/ttyACM0")], Target::Serial(Some("/dev/ttyACM0".into())))]
+    #[case::tcp(&[], &[(ENV_TCP, "node.local:5050")], Target::Tcp("node.local".into(), Some(5050)))]
+    #[case::empty_is_unset(&[], &[(ENV_SERIAL, ""), (ENV_TCP, " ")], Target::Auto)]
+    #[case::option_wins(&["-t", "a"], &[(ENV_TCP, "b")], Target::Tcp("a".into(), None))]
+    #[case::opposite_option_wins(&["-s"], &[(ENV_TCP, "b")], Target::Serial(None))]
+    #[case::ignored_when_overridden(&["-t", "a"], &[(ENV_SERIAL, "x"), (ENV_TCP, "b:c")],
+        Target::Tcp("a".into(), None))]
+    fn target_from_env(
+        #[case] args: &[&str],
+        #[case] env: &[(&str, &str)],
+        #[case] expected: Target,
+    ) {
+        assert_eq!(with_env(args, env).unwrap().target(), expected);
+    }
+
+    #[test]
+    fn mesh_from_env() {
+        let env = [(ENV_MESH, "MeshCore")];
+        assert_eq!(with_env(&[], &env).unwrap().mesh, Some(Mesh::MeshCore));
+        let cli = with_env(&["-m", "meshtastic"], &env).unwrap();
+        assert_eq!(cli.mesh, Some(Mesh::Meshtastic));
+    }
+
+    #[rstest]
+    #[case(&[(ENV_SERIAL, "/dev/ttyACM0"), (ENV_TCP, "a")], ENV_SERIAL)]
+    #[case(&[(ENV_TCP, "a:b")], ENV_TCP)]
+    #[case(&[(ENV_MESH, "lorawan")], ENV_MESH)]
+    fn invalid_env(#[case] env: &[(&str, &str)], #[case] named: &str) {
+        assert!(with_env(&[], env).unwrap_err().contains(named));
     }
 
     #[test]

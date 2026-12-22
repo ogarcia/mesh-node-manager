@@ -53,6 +53,8 @@ help-examples =
 
 error-duration = invalid duration '{ $value }'; use e.g. 30m, 24h, 7d or 2w
 error-host = invalid host '{ $value }'; use e.g. 192.168.1.10 or 192.168.1.10:4403
+error-mesh = invalid network '{ $value }'; use meshtastic or meshcore
+error-env-both = { $serial } and { $tcp } cannot be used together; unset one, or give --serial or --tcp
 error-node-id = invalid node '{ $value }'; use e.g. !aabbccdd (Meshtastic) or aabbccddeeff (MeshCore)
 error-not-in-mesh = "{ $what }" does not exist in { $mesh }
 error-no-criterion = say which nodes to clean, with --type or --older-than

@@ -53,6 +53,8 @@ help-examples =
 
 error-duration = duración no válida '{ $value }'; usa p. ej. 30m, 24h, 7d o 2w
 error-host = host no válido '{ $value }'; usa p. ej. 192.168.1.10 o 192.168.1.10:4403
+error-mesh = red no válida '{ $value }'; usa meshtastic o meshcore
+error-env-both = { $serial } y { $tcp } no pueden usarse a la vez; quita una o indica --serial o --tcp
 error-node-id = nodo no válido '{ $value }'; usa p. ej. !aabbccdd (Meshtastic) o aabbccddeeff (MeshCore)
 error-not-in-mesh = «{ $what }» no existe en { $mesh }
 error-no-criterion = indica qué nodos limpiar, con --type o --older-than
