@@ -7,12 +7,12 @@ use std::time::Duration;
 
 use clap::{ArgAction, Args, Command, CommandFactory, FromArgMatches, Parser, Subcommand};
 
-use crate::device::{DEFAULT_TCP_PORT, Target};
+use crate::device::Target;
 use crate::fl;
-use crate::nodes::{Selection, SortKey};
+use crate::nodes::{Filter, Mesh, NodeRef, NodeType, SortKey};
 
 #[derive(Parser, Debug)]
-#[command(name = "meshtastic-node-manager", version)]
+#[command(name = "mesh-node-manager", version)]
 #[command(
     disable_help_flag = true,
     disable_version_flag = true,
@@ -25,7 +25,10 @@ pub struct Cli {
 
     #[arg(short, long, global = true, visible_alias = "host", value_name = "HOST",
           num_args = 0..=1, default_missing_value = "localhost", value_parser = parse_host)]
-    pub tcp: Option<(String, u16)>,
+    pub tcp: Option<(String, Option<u16>)>,
+
+    #[arg(short, long, global = true, value_enum, value_name = "MESH")]
+    pub mesh: Option<Mesh>,
 
     #[arg(short, long, global = true, action = ArgAction::Count)]
     pub verbose: u8,
@@ -36,7 +39,7 @@ pub struct Cli {
     #[arg(short = 'V', long, action = ArgAction::Version)]
     version: Option<bool>,
 
-    /// What to do; lists the nodedb when omitted.
+    /// What to do; lists the nodes when omitted.
     #[command(subcommand)]
     pub command: Option<Cmd>,
 }
@@ -44,7 +47,7 @@ pub struct Cli {
 #[derive(Subcommand, Debug, Clone, PartialEq, Eq)]
 #[command(disable_help_flag = true)]
 pub enum Cmd {
-    List(ViewArgs),
+    List(ListArgs),
     Clean(CleanArgs),
     Remove(RemoveArgs),
     Favorite(NodeArgs),
@@ -56,8 +59,30 @@ pub enum Cmd {
 
 impl Default for Cmd {
     fn default() -> Self {
-        Cmd::List(ViewArgs::default())
+        Cmd::List(ListArgs::default())
     }
+}
+
+/// Selection by type.
+#[derive(Args, Debug, Clone, Default, PartialEq, Eq)]
+pub struct TypeArgs {
+    #[arg(
+        short = 'T',
+        long = "type",
+        value_enum,
+        value_name = "TYPE",
+        value_delimiter = ','
+    )]
+    pub types: Vec<NodeType>,
+}
+
+#[derive(Args, Debug, Clone, Default, PartialEq, Eq)]
+pub struct ListArgs {
+    #[command(flatten)]
+    pub types: TypeArgs,
+
+    #[command(flatten)]
+    pub view: ViewArgs,
 }
 
 /// Table sorting.
@@ -85,6 +110,9 @@ pub struct CleanArgs {
     #[arg(short, long)]
     pub unknown: bool,
 
+    #[command(flatten)]
+    pub types: TypeArgs,
+
     #[arg(short, long, value_name = "DURATION", value_parser = parse_duration)]
     pub older_than: Option<Duration>,
 
@@ -99,20 +127,46 @@ pub struct CleanArgs {
 }
 
 impl CleanArgs {
-    /// With no criterion at all, only partially-known nodes are selected.
-    pub fn selection(&self) -> Selection {
-        Selection::Filter {
-            unknown: self.unknown || self.older_than.is_none(),
+    /// The nodes to select in `mesh`.
+    ///
+    /// With no criterion at all, those partially known.  MeshCore has none
+    /// such, and nothing else would be safe to assume: it is an error.
+    pub fn filter(&self, mesh: Mesh) -> Result<Filter, String> {
+        if self.unknown && mesh == Mesh::MeshCore {
+            return Err(fl!("error-not-in-mesh", what = "--unknown", mesh = mesh));
+        }
+        let types = self.types.checked(mesh)?;
+        let nothing = !self.unknown && types.is_empty() && self.older_than.is_none();
+        if nothing && mesh == Mesh::MeshCore {
+            return Err(fl!("error-no-criterion"));
+        }
+        Ok(Filter {
+            unknown: self.unknown || nothing,
+            types,
             older_than: self.older_than,
             include_never: self.include_never,
+        })
+    }
+}
+
+impl TypeArgs {
+    /// The types given, all of which must exist in `mesh`.
+    pub fn checked(&self, mesh: Mesh) -> Result<Vec<NodeType>, String> {
+        match self.types.iter().find(|t| !t.exists_in(mesh)) {
+            Some(t) => Err(fl!(
+                "error-not-in-mesh",
+                what = format!("--type {t}"),
+                mesh = mesh
+            )),
+            None => Ok(self.types.clone()),
         }
     }
 }
 
 #[derive(Args, Debug, Clone, PartialEq, Eq)]
 pub struct RemoveArgs {
-    #[arg(value_name = "NODE", required = true, num_args = 1.., value_parser = parse_node_id)]
-    pub nodes: Vec<u32>,
+    #[arg(value_name = "NODE", required = true, num_args = 1.., value_parser = parse_node)]
+    pub nodes: Vec<NodeRef>,
 
     #[command(flatten)]
     pub confirm: ConfirmArgs,
@@ -120,8 +174,8 @@ pub struct RemoveArgs {
 
 #[derive(Args, Debug, Clone, PartialEq, Eq)]
 pub struct NodeArgs {
-    #[arg(value_name = "NODE", required = true, num_args = 1.., value_parser = parse_node_id)]
-    pub nodes: Vec<u32>,
+    #[arg(value_name = "NODE", required = true, num_args = 1.., value_parser = parse_node)]
+    pub nodes: Vec<NodeRef>,
 }
 
 impl Cli {
@@ -194,6 +248,8 @@ fn arg_help(id: &str) -> Option<(String, String)> {
     Some(match id {
         "serial" => (fl!("help-serial"), connection),
         "tcp" => (fl!("help-tcp"), connection),
+        "mesh" => (fl!("help-mesh"), connection),
+        "types" => (fl!("help-type"), selection),
         "verbose" => (fl!("help-verbose"), output),
         "help" => (fl!("help-help"), output),
         "version" => (fl!("help-version"), output),
@@ -250,7 +306,7 @@ pub fn parse_duration(value: &str) -> Result<Duration, String> {
 
 /// Parse `host`, `host:port` or `scheme://host[:port]` into host and port.
 /// IPv6 addresses need brackets when a port is given (`[fe80::1]:4403`).
-pub fn parse_host(value: &str) -> Result<(String, u16), String> {
+pub fn parse_host(value: &str) -> Result<(String, Option<u16>), String> {
     let invalid = || fl!("error-host", value = value);
     let raw = value.trim();
     let raw = raw.split_once("://").map_or(raw, |(_, rest)| rest);
@@ -258,9 +314,9 @@ pub fn parse_host(value: &str) -> Result<(String, u16), String> {
     let (host, port) = match raw.rsplit_once(':') {
         // An IPv6 address without brackets has several colons and no port.
         Some((h, p)) if !h.contains(':') || h.ends_with(']') => {
-            (h, p.parse().map_err(|_| invalid())?)
+            (h, Some(p.parse().map_err(|_| invalid())?))
         }
-        _ => (raw, DEFAULT_TCP_PORT),
+        _ => (raw, None),
     };
     let host = host.trim_start_matches('[').trim_end_matches(']');
     if host.is_empty() || host.contains(['/', ' ']) {
@@ -269,14 +325,10 @@ pub fn parse_host(value: &str) -> Result<(String, u16), String> {
     Ok((host.to_lowercase(), port))
 }
 
-/// Parse a node id given as `!aabbccdd`, `0xaabbccdd` or a decimal number.
-pub fn parse_node_id(value: &str) -> Result<u32, String> {
-    let v = value.trim();
-    let parsed = match v.strip_prefix('!').or_else(|| v.strip_prefix("0x")) {
-        Some(hex) => u32::from_str_radix(hex, 16),
-        None => v.parse(),
-    };
-    parsed.map_err(|_| fl!("error-node-id", value = value))
+fn parse_node(value: &str) -> Result<NodeRef, String> {
+    value
+        .parse()
+        .map_err(|()| fl!("error-node-id", value = value))
 }
 
 #[cfg(test)]
@@ -286,7 +338,7 @@ mod tests {
     use rstest::rstest;
 
     fn parse_from(args: &[&str]) -> Result<Cli, clap::Error> {
-        let argv = std::iter::once("meshtastic-node-manager").chain(args.iter().copied());
+        let argv = std::iter::once("mesh-node-manager").chain(args.iter().copied());
         let matches = command().try_get_matches_from(argv)?;
         Cli::from_arg_matches(&matches)
     }
@@ -362,14 +414,14 @@ mod tests {
     }
 
     #[rstest]
-    #[case("Node.local", "node.local", 4403)]
-    #[case("192.168.1.10", "192.168.1.10", 4403)]
-    #[case("192.168.1.10:5000", "192.168.1.10", 5000)]
-    #[case("http://10.0.0.1", "10.0.0.1", 4403)]
-    #[case("HTTP://10.0.0.1:1234/", "10.0.0.1", 1234)]
-    #[case("[fe80::1]:4000", "fe80::1", 4000)]
-    #[case("fe80::1", "fe80::1", 4403)]
-    fn host_valid(#[case] value: &str, #[case] host: &str, #[case] port: u16) {
+    #[case("Node.local", "node.local", None)]
+    #[case("192.168.1.10", "192.168.1.10", None)]
+    #[case("192.168.1.10:5000", "192.168.1.10", Some(5000))]
+    #[case("http://10.0.0.1", "10.0.0.1", None)]
+    #[case("HTTP://10.0.0.1:1234/", "10.0.0.1", Some(1234))]
+    #[case("[fe80::1]:4000", "fe80::1", Some(4000))]
+    #[case("fe80::1", "fe80::1", None)]
+    fn host_valid(#[case] value: &str, #[case] host: &str, #[case] port: Option<u16>) {
         assert_eq!(parse_host(value), Ok((host.to_string(), port)));
     }
 
@@ -385,29 +437,12 @@ mod tests {
         assert!(parse_host(value).is_err());
     }
 
-    #[rstest]
-    #[case("!aabbccdd", 0xaabbccdd)]
-    #[case("0x10", 16)]
-    #[case("42", 42)]
-    fn node_id_valid(#[case] value: &str, #[case] num: u32) {
-        assert_eq!(parse_node_id(value), Ok(num));
-    }
-
-    #[rstest]
-    #[case("!zz")]
-    #[case("!")]
-    #[case("node")]
-    #[case("!1aabbccdd")]
-    fn node_id_invalid(#[case] value: &str) {
-        assert!(parse_node_id(value).is_err());
-    }
-
     #[test]
     fn no_command_lists() {
         let cli = parse_from(&[]).unwrap();
         assert!(matches!(cli.target(), Target::Auto));
-        assert_eq!(cli.action(), Cmd::List(ViewArgs::default()));
-        assert_eq!(cli.verbose, 0);
+        assert_eq!(cli.action(), Cmd::List(ListArgs::default()));
+        assert_eq!((cli.verbose, cli.mesh), (0, None));
     }
 
     #[rstest]
@@ -435,13 +470,13 @@ mod tests {
     }
 
     #[rstest]
-    #[case(&["-t"], "localhost", 4403)]
-    #[case(&["--tcp"], "localhost", 4403)]
-    #[case(&["--host"], "localhost", 4403)]
-    #[case(&["-t", "192.168.1.10"], "192.168.1.10", 4403)]
-    #[case(&["--tcp", "192.168.1.10:5000", "list"], "192.168.1.10", 5000)]
-    #[case(&["set-time", "--host", "http://node.local:1234"], "node.local", 1234)]
-    fn tcp(#[case] args: &[&str], #[case] host: &str, #[case] port: u16) {
+    #[case(&["-t"], "localhost", None)]
+    #[case(&["--tcp"], "localhost", None)]
+    #[case(&["--host"], "localhost", None)]
+    #[case(&["-t", "192.168.1.10"], "192.168.1.10", None)]
+    #[case(&["--tcp", "192.168.1.10:5000", "list"], "192.168.1.10", Some(5000))]
+    #[case(&["set-time", "--host", "http://node.local:1234"], "node.local", Some(1234))]
+    fn tcp(#[case] args: &[&str], #[case] host: &str, #[case] port: Option<u16>) {
         let Target::Tcp(h, p) = parse_from(args).unwrap().target() else {
             panic!("expected TCP target");
         };
@@ -457,11 +492,11 @@ mod tests {
 
     #[test]
     fn list_sorting() {
-        let Cmd::List(view) = cmd(&["list", "--sort-by", "name", "--reverse"]) else {
+        let Cmd::List(list) = cmd(&["list", "--sort-by", "name", "--reverse"]) else {
             panic!("expected list");
         };
-        assert_eq!(view.sort_by, SortKey::Name);
-        assert!(view.reverse);
+        assert_eq!(list.view.sort_by, SortKey::Name);
+        assert!(list.view.reverse);
     }
 
     fn clean(args: &[&str]) -> CleanArgs {
@@ -475,43 +510,78 @@ mod tests {
     }
 
     #[test]
-    fn clean_defaults_to_unknown() {
+    fn mesh_is_global() {
+        let cli = parse_from(&["list", "-m", "meshcore"]).unwrap();
+        assert_eq!(cli.mesh, Some(Mesh::MeshCore));
+    }
+
+    #[rstest]
+    #[case(&["-T", "repeater,room"])]
+    #[case(&["--type", "repeater", "--type", "room"])]
+    fn several_types(#[case] args: &[&str]) {
+        let types = clean(args).types;
+        let expected = vec![NodeType::Repeater, NodeType::Room];
+        assert_eq!(types.checked(Mesh::MeshCore), Ok(expected));
+        assert!(types.checked(Mesh::Meshtastic).is_err());
+    }
+
+    #[test]
+    fn clean_without_criteria() {
         let c = clean(&[]);
-        assert_eq!(
-            c.selection(),
-            Selection::Filter {
-                unknown: true,
-                older_than: None,
-                include_never: false
-            }
-        );
+        let unknown = Filter {
+            unknown: true,
+            ..Filter::default()
+        };
+        assert_eq!(c.filter(Mesh::Meshtastic), Ok(unknown));
+        assert!(c.filter(Mesh::MeshCore).is_err());
         assert_eq!(c.view, ViewArgs::default());
         assert_eq!(c.confirm, ConfirmArgs::default());
     }
 
-    #[test]
-    fn clean_older_than_alone_selects_by_age_only() {
+    #[rstest]
+    #[case(Mesh::Meshtastic)]
+    #[case(Mesh::MeshCore)]
+    fn a_criterion_replaces_the_default(#[case] mesh: Mesh) {
+        let older_than = Some(Duration::from_secs(30 * 86_400));
         assert_eq!(
-            clean(&["--older-than", "30d"]).selection(),
-            Selection::Filter {
-                unknown: false,
-                older_than: Some(Duration::from_secs(30 * 86_400)),
-                include_never: false
-            }
+            clean(&["--older-than", "30d"]).filter(mesh),
+            Ok(Filter {
+                older_than,
+                ..Filter::default()
+            })
+        );
+        assert_eq!(
+            clean(&["--type", "sensor"]).filter(mesh),
+            Ok(Filter {
+                types: vec![NodeType::Sensor],
+                ..Filter::default()
+            })
         );
     }
 
     #[test]
-    fn clean_unknown_and_older_than_combine() {
-        let c = clean(&["-u", "-o", "2w", "--include-never", "-n", "--sort-by", "id"]);
+    fn criteria_combine() {
+        let c = clean(&[
+            "-u",
+            "-o",
+            "2w",
+            "-T",
+            "router",
+            "--include-never",
+            "-n",
+            "--sort-by",
+            "id",
+        ]);
         assert_eq!(
-            c.selection(),
-            Selection::Filter {
+            c.filter(Mesh::Meshtastic),
+            Ok(Filter {
                 unknown: true,
+                types: vec![NodeType::Router],
                 older_than: Some(Duration::from_secs(14 * 86_400)),
                 include_never: true
-            }
+            })
         );
+        assert!(c.filter(Mesh::MeshCore).is_err());
         assert!(c.confirm.dry_run);
         assert_eq!(c.view.sort_by, SortKey::Id);
     }
@@ -521,7 +591,10 @@ mod tests {
         let Cmd::Remove(r) = cmd(&["remove", "!0000000a", "11", "0xc", "-y"]) else {
             panic!("expected remove");
         };
-        assert_eq!(r.nodes, vec![10, 11, 12]);
+        assert_eq!(
+            r.nodes,
+            ["!0000000a", "11", "0xc"].map(|n| n.parse().unwrap())
+        );
         assert!(r.confirm.yes && !r.confirm.dry_run);
     }
 
@@ -535,7 +608,7 @@ mod tests {
             Cmd::Favorite(n) | Cmd::Unfavorite(n) | Cmd::Ignore(n) | Cmd::Unignore(n) => n.nodes,
             other => panic!("unexpected {other:?}"),
         };
-        assert_eq!(nodes, vec![10, 11]);
+        assert_eq!(nodes, ["!0000000a", "11"].map(|n| n.parse().unwrap()));
     }
 
     #[test]
@@ -572,6 +645,8 @@ mod tests {
     #[case(&["-t", "host:abc"])]
     #[case(&["remove", "!zz"])]
     #[case(&["list", "--sort-by", "colour"])]
+    #[case(&["list", "--type", "toaster"])]
+    #[case(&["--mesh", "lorawan"])]
     fn invalid_values(#[case] args: &[&str]) {
         assert!(matches!(
             err_kind(args),

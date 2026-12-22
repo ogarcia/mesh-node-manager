@@ -1,276 +1,309 @@
-//! Device session: connection, nodedb download and node removal.
-//!
-//! The `meshtastic` crate only exposes a raw `FromRadio` stream, so the
-//! nodedb is rebuilt here from the packets the device sends during the
-//! config handshake, and admin requests (node removal, flags, clock) are
-//! hand-built packets.
+//! A device of either network: finding out which one it speaks, and what can
+//! be done with it.
 
-use std::collections::BTreeMap;
 use std::time::Duration;
 
-use anyhow::{Result, anyhow, bail};
-use log::{debug, info, warn};
-use meshtastic::Message;
-use meshtastic::api::{ConnectedStreamApi, StreamApi};
-use meshtastic::packet::PacketReceiver;
-use meshtastic::protobufs::{self, admin_message, from_radio, mesh_packet, to_radio};
-use meshtastic::utils;
-use serialport::SerialPortType;
-use tokio::time::{Instant, timeout_at};
+use anyhow::{Result, anyhow};
+use tokio::time::{Instant, sleep};
 
-use crate::fl;
-
-/// Standard Meshtastic TCP port.
-pub const DEFAULT_TCP_PORT: u16 = 4403;
-
-/// Maximum time to wait for the device to finish sending its config and
-/// nodedb.  Large nodedbs over serial can take a while.
-const CONFIG_TIMEOUT: Duration = Duration::from_secs(60);
-
-/// Maximum time to wait for the device to acknowledge an admin request.
-const ADMIN_ACK_TIMEOUT: Duration = Duration::from_secs(10);
+use crate::link::{Framing, Link};
+use crate::nodes::{Mesh, Node, NodeFlag, NodeId};
+use crate::{debug, fl, info, meshcore, meshtastic};
 
 /// Where to connect to.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Target {
     /// Serial device; `None` means auto-detect.
     Serial(Option<String>),
-    /// TCP host and port.
-    Tcp(String, u16),
+    /// TCP host and port; without one, the usual ports are tried.
+    Tcp(String, Option<u16>),
     /// Try serial auto-detection first, then TCP on localhost.
     Auto,
 }
 
 /// A concrete device address, once auto-detection has been resolved.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Endpoint {
     Serial(String),
-    Tcp(String, u16),
+    Tcp(String, Option<u16>),
 }
 
-/// Per-node flags stored in the nodedb.
+/// How a request to the device ended, other than in an error.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum NodeFlag {
-    Favorite,
-    Ignored,
+pub enum Outcome {
+    Confirmed,
+    /// No answer came in time; it may have been done all the same.
+    Unconfirmed,
 }
 
-/// An open, configured session with a Meshtastic device.
-pub struct Device {
-    api: ConnectedStreamApi,
-    rx: PacketReceiver,
-    /// Node number of the device we are connected to.
-    pub my_node_num: u32,
-    /// Full nodedb, keyed by node number (includes our own node).
-    pub nodes: BTreeMap<u32, protobufs::NodeInfo>,
+/// Over serial, a device that restarts as the port is opened takes a while.
+const SERIAL_ROUNDS: u32 = 5;
+const SERIAL_ROUND: Duration = Duration::from_secs(3);
+
+/// How long to wait for a first answer over TCP, when there is another
+/// network to try and when there is not.
+const TCP_TRY: Duration = Duration::from_secs(5);
+const TCP_LAST_TRY: Duration = Duration::from_secs(10);
+
+/// An open session with a device whose nodes have been read.
+pub enum Device {
+    Meshtastic(meshtastic::Radio),
+    MeshCore(meshcore::Radio),
+}
+
+/// What a device answered to a probe.
+struct Answer {
+    mesh: Mesh,
+    /// All it has said so far.
+    received: Vec<u8>,
+}
+
+/// Wait until the device says something only one network says.
+async fn recognise(
+    link: &mut Link,
+    meshes: &[Mesh],
+    received: &mut Vec<u8>,
+    deadline: Instant,
+) -> Result<Option<Mesh>> {
+    while let Some(chunk) = link.receive(deadline).await? {
+        debug!("{} byte(s) received while probing", chunk.len());
+        received.extend(chunk);
+        let recognised = |mesh: &Mesh| match mesh {
+            Mesh::Meshtastic => meshtastic::Frames::default()
+                .feed(received)
+                .iter()
+                .any(|p| meshtastic::recognises(p)),
+            Mesh::MeshCore => meshcore::Frames::default()
+                .feed(received)
+                .iter()
+                .any(|p| meshcore::recognises(p)),
+        };
+        if let Some(mesh) = meshes.iter().find(|mesh| recognised(mesh)) {
+            return Ok(Some(*mesh));
+        }
+    }
+    Ok(None)
+}
+
+/// Probe over serial, for every network at once: both firmwares skip the
+/// bytes of the other there.  Opening the port again to try them one by one
+/// could restart the device each time.
+async fn probe_serial(
+    link: &mut Link,
+    meshes: &[Mesh],
+    hello: &meshtastic::Hello,
+) -> Result<Option<Answer>> {
+    let mut received = Vec::new();
+    for round in 1..=SERIAL_ROUNDS {
+        debug!("probing over serial, round {round}");
+        if meshes.contains(&Mesh::MeshCore) {
+            link.send(&meshcore::hello()).await?;
+        }
+        if meshes.contains(&Mesh::Meshtastic) {
+            link.send(meshtastic::Hello::wake_up()).await?;
+            sleep(Duration::from_millis(100)).await;
+            link.send(hello.frame()).await?;
+        }
+        let deadline = Instant::now() + SERIAL_ROUND;
+        if let Some(mesh) = recognise(link, meshes, &mut received, deadline).await? {
+            return Ok(Some(Answer { mesh, received }));
+        }
+    }
+    Ok(None)
+}
+
+/// Probe over TCP for a single network.  Each needs a connection of its own:
+/// over WiFi, MeshCore does not skip the bytes of the other but takes them
+/// for a frame, and waits for the rest of it.
+async fn probe_tcp(
+    link: &mut Link,
+    mesh: Mesh,
+    hello: &meshtastic::Hello,
+    timeout: Duration,
+) -> Result<Option<Answer>> {
+    debug!("probing over TCP for {mesh}");
+    match mesh {
+        Mesh::Meshtastic => link.send(hello.frame()).await?,
+        Mesh::MeshCore => link.send(&meshcore::hello()).await?,
+    }
+    let mut received = Vec::new();
+    let mesh = recognise(link, &[mesh], &mut received, Instant::now() + timeout).await?;
+    Ok(mesh.map(|mesh| Answer { mesh, received }))
+}
+
+/// The networks and ports to try over TCP, in order.
+fn tcp_attempts(port: Option<u16>, mesh: Option<Mesh>) -> Vec<(Mesh, u16)> {
+    let default_port = |mesh| match mesh {
+        Mesh::Meshtastic => meshtastic::DEFAULT_TCP_PORT,
+        Mesh::MeshCore => meshcore::DEFAULT_TCP_PORT,
+    };
+    let meshes = match (mesh, port) {
+        (Some(mesh), _) => vec![mesh],
+        (None, None | Some(meshtastic::DEFAULT_TCP_PORT)) => {
+            vec![Mesh::Meshtastic, Mesh::MeshCore]
+        }
+        (None, Some(_)) => vec![Mesh::MeshCore, Mesh::Meshtastic],
+    };
+    meshes
+        .into_iter()
+        .map(|mesh| (mesh, port.unwrap_or_else(|| default_port(mesh))))
+        .collect()
 }
 
 impl Device {
-    /// Connect to `endpoint`, run the config handshake and download the nodedb.
-    pub async fn connect(endpoint: &Endpoint) -> Result<Self> {
-        let (rx, api) = match endpoint {
-            Endpoint::Serial(dev) => {
-                info!("connecting via serial to {dev}");
-                // Assert both DTR and RTS, as pyserial does.  The crate default
-                // (DTR on, RTS off) drives GPIO0 low through the usual ESP32
-                // auto-reset circuit: that is the user button on many boards,
-                // so the device sees a long press, and a reboot in that state
-                // lands in the bootloader.
-                let handle =
-                    utils::stream::build_serial_stream(dev.clone(), None, Some(true), Some(true))?;
-                StreamApi::new().connect(handle).await
+    /// Connect to `endpoint`, of the network `mesh` or of whichever answers,
+    /// and read its nodes.  `now` is the current Unix time.
+    pub async fn connect(endpoint: &Endpoint, mesh: Option<Mesh>, now: u32) -> Result<Self> {
+        let hello = meshtastic::Hello::new();
+        let (link, answer) = match endpoint {
+            Endpoint::Serial(path) => {
+                let meshes =
+                    mesh.map_or_else(|| vec![Mesh::MeshCore, Mesh::Meshtastic], |mesh| vec![mesh]);
+                let mut link = Link::serial(path).await?;
+                let answer = probe_serial(&mut link, &meshes, &hello).await?;
+                (
+                    link,
+                    answer.ok_or_else(|| anyhow!(fl!("error-not-recognised")))?,
+                )
             }
             Endpoint::Tcp(host, port) => {
-                info!("connecting via TCP to {host}:{port}");
-                let handle = utils::stream::build_tcp_stream(format!("{host}:{port}")).await?;
-                StreamApi::new().connect(handle).await
+                Self::connect_tcp(host, &tcp_attempts(*port, mesh), &hello).await?
             }
         };
-
-        let config_id: u32 = utils::generate_rand_id();
-        let api = api.configure(config_id).await?;
-        let mut device = Device {
-            api,
-            rx,
-            my_node_num: 0,
-            nodes: BTreeMap::new(),
-        };
-        device.read_config(config_id).await?;
-        Ok(device)
+        info!("it is a {} device", answer.mesh);
+        Ok(match answer.mesh {
+            Mesh::Meshtastic => {
+                Device::Meshtastic(meshtastic::Radio::open(link, &answer.received, &hello).await?)
+            }
+            Mesh::MeshCore => {
+                Device::MeshCore(meshcore::Radio::open(link, &answer.received, now).await?)
+            }
+        })
     }
 
-    /// Consume packets until the device signals the end of the config
-    /// handshake, recording our node number and every NodeInfo seen.
-    async fn read_config(&mut self, config_id: u32) -> Result<()> {
-        let deadline = Instant::now() + CONFIG_TIMEOUT;
-        loop {
-            let packet = timeout_at(deadline, self.rx.recv())
-                .await
-                .map_err(|_| anyhow!(fl!("error-config-timeout")))?
-                .ok_or_else(|| anyhow!(fl!("error-connection-closed")))?;
-
-            match packet.payload_variant {
-                Some(from_radio::PayloadVariant::MyInfo(info)) => {
-                    debug!("my_node_num = !{:08x}", info.my_node_num);
-                    self.my_node_num = info.my_node_num;
+    async fn connect_tcp(
+        host: &str,
+        attempts: &[(Mesh, u16)],
+        hello: &meshtastic::Hello,
+    ) -> Result<(Link, Answer)> {
+        let mut error = None;
+        for (i, &(mesh, port)) in attempts.iter().enumerate() {
+            let last = i + 1 == attempts.len();
+            let timeout = if last { TCP_LAST_TRY } else { TCP_TRY };
+            let attempt = async {
+                let mut link = Link::tcp(host, port).await?;
+                let answer = probe_tcp(&mut link, mesh, hello, timeout).await?;
+                anyhow::Ok((link, answer))
+            };
+            match attempt.await {
+                Ok((link, Some(answer))) => return Ok((link, answer)),
+                Ok((_, None)) => error = Some(anyhow!(fl!("error-not-recognised"))),
+                Err(e) => {
+                    debug!("{host}:{port} as {mesh}: {e:#}");
+                    // Something answering there says more than a closed port.
+                    error.get_or_insert(e);
                 }
-                Some(from_radio::PayloadVariant::NodeInfo(node)) => {
-                    debug!("nodeinfo !{:08x}", node.num);
-                    self.nodes.insert(node.num, node);
-                }
-                Some(from_radio::PayloadVariant::ConfigCompleteId(id)) if id == config_id => {
-                    info!("config complete: {} node(s) in nodedb", self.nodes.len());
-                    break;
-                }
-                _ => {}
             }
         }
-        if self.my_node_num == 0 {
-            bail!(fl!("error-no-my-info"));
-        }
-        Ok(())
+        Err(error.expect("there is always something to try"))
     }
 
-    /// Ask the device to drop `node_num` from its nodedb.
-    ///
-    /// Returns `Ok(true)` when the device acknowledged the request and
-    /// `Ok(false)` when no acknowledgement arrived in time (the removal may
-    /// still have been applied).
-    pub async fn remove_node(&mut self, node_num: u32) -> Result<bool> {
-        debug!("removing !{node_num:08x}");
-        self.send_admin(admin_message::PayloadVariant::RemoveByNodenum(node_num))
-            .await
-    }
-
-    /// Set or clear a per-node `flag`.
-    ///
-    /// Returns whether the device acknowledged the request, as
-    /// [`Device::remove_node`] does.
-    pub async fn set_flag(&mut self, node_num: u32, flag: NodeFlag, on: bool) -> Result<bool> {
-        debug!("setting {flag:?}={on} on !{node_num:08x}");
-        use admin_message::PayloadVariant as P;
-        let request = match (flag, on) {
-            (NodeFlag::Favorite, true) => P::SetFavoriteNode(node_num),
-            (NodeFlag::Favorite, false) => P::RemoveFavoriteNode(node_num),
-            (NodeFlag::Ignored, true) => P::SetIgnoredNode(node_num),
-            (NodeFlag::Ignored, false) => P::RemoveIgnoredNode(node_num),
-        };
-        self.send_admin(request).await
-    }
-
-    /// Set the device clock to `epoch_secs` (Unix time).
-    pub async fn set_time(&mut self, epoch_secs: u32) -> Result<bool> {
-        debug!("setting device time to {epoch_secs}");
-        self.send_admin(admin_message::PayloadVariant::SetTimeOnly(epoch_secs))
-            .await
-    }
-
-    /// Send an admin request to the connected node and wait for its ack.
-    async fn send_admin(&mut self, request: admin_message::PayloadVariant) -> Result<bool> {
-        let admin = protobufs::AdminMessage {
-            payload_variant: Some(request),
-            session_passkey: Vec::new(),
-        };
-        // Built by hand instead of using send_mesh_packet() so that we know
-        // the packet id and can match the routing ack the firmware replies with.
-        let packet_id: u32 = utils::generate_rand_id();
-        let packet = protobufs::MeshPacket {
-            from: self.my_node_num,
-            to: self.my_node_num,
-            id: packet_id,
-            channel: 0,
-            payload_variant: Some(mesh_packet::PayloadVariant::Decoded(protobufs::Data {
-                portnum: protobufs::PortNum::AdminApp as i32,
-                payload: admin.encode_to_vec(),
-                want_response: true,
-                ..Default::default()
-            })),
-            ..Default::default()
-        };
-        self.api
-            .send_to_radio_packet(Some(to_radio::PayloadVariant::Packet(packet)))
-            .await?;
-        debug!("sent admin packet {packet_id:#x}");
-
-        self.wait_for_ack(packet_id).await
-    }
-
-    /// Wait for a routing packet answering `request_id`.
-    async fn wait_for_ack(&mut self, request_id: u32) -> Result<bool> {
-        let deadline = Instant::now() + ADMIN_ACK_TIMEOUT;
-        loop {
-            let Ok(packet) = timeout_at(deadline, self.rx.recv()).await else {
-                warn!("no acknowledgement for request {request_id:#x}");
-                return Ok(false);
-            };
-            let packet = packet.ok_or_else(|| anyhow!(fl!("error-connection-closed")))?;
-
-            let Some(from_radio::PayloadVariant::Packet(mp)) = packet.payload_variant else {
-                continue;
-            };
-            let Some(mesh_packet::PayloadVariant::Decoded(data)) = mp.payload_variant else {
-                continue;
-            };
-            if data.request_id != request_id
-                || data.portnum != protobufs::PortNum::RoutingApp as i32
-            {
-                continue;
-            }
-            let routing = protobufs::Routing::decode(data.payload.as_slice())?;
-            match routing.variant {
-                Some(protobufs::routing::Variant::ErrorReason(0)) => return Ok(true),
-                Some(protobufs::routing::Variant::ErrorReason(code)) => {
-                    let reason = protobufs::routing::Error::try_from(code)
-                        .map(|e| e.as_str_name())
-                        .unwrap_or("UNKNOWN");
-                    bail!(fl!("error-rejected", reason = reason));
-                }
-                _ => return Ok(true),
-            }
+    pub fn mesh(&self) -> Mesh {
+        match self {
+            Device::Meshtastic(_) => Mesh::Meshtastic,
+            Device::MeshCore(_) => Mesh::MeshCore,
         }
     }
 
-    /// Close the connection cleanly.
-    pub async fn disconnect(self) -> Result<()> {
-        self.api.disconnect().await?;
-        Ok(())
+    /// The device's own node.
+    pub fn own(&self) -> Option<Node> {
+        match self {
+            Device::Meshtastic(radio) => radio.own(),
+            Device::MeshCore(radio) => Some(radio.own()),
+        }
+    }
+
+    /// The nodes it keeps, besides its own.
+    pub fn nodes(&self) -> Vec<Node> {
+        match self {
+            Device::Meshtastic(radio) => radio.nodes(),
+            Device::MeshCore(radio) => radio.nodes(),
+        }
+    }
+
+    /// How many nodes it can keep, if it says.
+    pub fn capacity(&self) -> Option<u16> {
+        match self {
+            Device::Meshtastic(_) => None,
+            Device::MeshCore(radio) => radio.max_contacts(),
+        }
+    }
+
+    /// Seconds its clock is ahead of ours (behind if negative), if it says.
+    pub fn clock_offset(&self) -> Option<i64> {
+        match self {
+            Device::Meshtastic(_) => None,
+            Device::MeshCore(radio) => radio.clock_offset(),
+        }
+    }
+
+    pub async fn remove(&mut self, id: &NodeId) -> Result<Outcome> {
+        match (self, id) {
+            (Device::Meshtastic(radio), NodeId::Meshtastic(num)) => radio.remove(*num).await,
+            (Device::MeshCore(radio), NodeId::MeshCore(key)) => radio.remove(key).await,
+            _ => unreachable!("ids come from the device itself"),
+        }
+    }
+
+    pub async fn set_flag(&mut self, id: &NodeId, flag: NodeFlag, on: bool) -> Result<Outcome> {
+        match (self, id, flag) {
+            (Device::Meshtastic(radio), NodeId::Meshtastic(num), _) => {
+                radio.set_flag(*num, flag, on).await
+            }
+            (Device::MeshCore(radio), NodeId::MeshCore(key), NodeFlag::Favorite) => {
+                radio.set_favorite(key, on).await
+            }
+            _ => Err(anyhow!(fl!(
+                "error-not-in-mesh",
+                what = "ignore",
+                mesh = Mesh::MeshCore
+            ))),
+        }
+    }
+
+    pub async fn set_time(&mut self, epoch_secs: u32) -> Result<Outcome> {
+        match self {
+            Device::Meshtastic(radio) => radio.set_time(epoch_secs).await,
+            Device::MeshCore(radio) => radio.set_time(epoch_secs).await,
+        }
+    }
+
+    pub async fn close(self) -> Result<()> {
+        match self {
+            Device::Meshtastic(radio) => radio.close().await,
+            Device::MeshCore(radio) => radio.close().await,
+        }
     }
 }
 
-/// USB vendor ids of the serial bridges and MCUs found on Meshtastic boards.
-const KNOWN_VIDS: &[u16] = &[
-    0x10c4, // Silicon Labs CP210x
-    0x1a86, // WCH CH340 / CH9102
-    0x0403, // FTDI
-    0x303a, // Espressif native USB
-    0x239a, // Adafruit (nRF52 / RAK bootloaders)
-    0x2886, // Seeed
-    0x2e8a, // Raspberry Pi RP2040
-];
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use Mesh::{MeshCore, Meshtastic};
+    use rstest::rstest;
 
-/// List USB serial ports, likely Meshtastic devices first.
-///
-/// Only USB ports are considered, which leaves out the built-in `/dev/ttyS*`
-/// UARTs that the generic enumeration also reports.  Ports from vendors not
-/// in [`KNOWN_VIDS`] are kept, after the known ones, so unusual boards still
-/// work.
-pub fn serial_ports() -> Result<Vec<String>> {
-    let mut ports: Vec<_> = serialport::available_ports()?
-        .into_iter()
-        .filter_map(|p| match p.port_type {
-            SerialPortType::UsbPort(usb) => Some((p.port_name, usb)),
-            _ => None,
-        })
-        .collect();
-    ports.sort_by_key(|(name, usb)| (!KNOWN_VIDS.contains(&usb.vid), name.clone()));
-
-    for (name, usb) in &ports {
-        debug!(
-            "serial candidate {name} ({:04x}:{:04x} {})",
-            usb.vid,
-            usb.pid,
-            usb.product.as_deref().unwrap_or("?")
-        );
+    #[rstest]
+    #[case(None, None, &[(Meshtastic, 4403), (MeshCore, 5000)])]
+    #[case(None, Some(MeshCore), &[(MeshCore, 5000)])]
+    #[case(Some(4403), None, &[(Meshtastic, 4403), (MeshCore, 4403)])]
+    #[case(Some(5000), None, &[(MeshCore, 5000), (Meshtastic, 5000)])]
+    #[case(Some(5050), None, &[(MeshCore, 5050), (Meshtastic, 5050)])]
+    #[case(Some(5050), Some(Meshtastic), &[(Meshtastic, 5050)])]
+    fn attempts(
+        #[case] port: Option<u16>,
+        #[case] mesh: Option<Mesh>,
+        #[case] expected: &[(Mesh, u16)],
+    ) {
+        assert_eq!(tcp_attempts(port, mesh), expected);
     }
-    Ok(ports.into_iter().map(|(name, _)| name).collect())
 }
