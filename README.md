@@ -66,6 +66,7 @@ The MeshCore device keeps 14 nodes, out of 350 possible.
 - **Cleanup** of nodes by type, of those not heard for a given time, or of
   those only partially known, with a dry-run mode.
 - **Explicit removal** of specific nodes.
+- **Adding nodes** from the links that the applications share.
 - **Favorites and ignored nodes**: mark and unmark them. They are never
   removed, and neither is your own node.
 - **Confirmed changes**: each request waits for the device to acknowledge it.
@@ -98,6 +99,7 @@ mesh-node-manager [OPTIONS] [COMMAND]
 | `list` | Show the nodes. **Default** when no command is given. |
 | `clean` | Remove nodes by type, stale or partially known. |
 | `remove NODE...` | Remove specific nodes. |
+| `add LINK...` | Add nodes from the links that share them. |
 | `favorite NODE...` / `unfavorite NODE...` | Mark or unmark nodes as favorites. |
 | `ignore NODE...` / `unignore NODE...` | Ignore nodes or stop ignoring them. Meshtastic only. |
 | `set-time` | Set the device clock to the system time. |
@@ -190,6 +192,32 @@ and `clean`. They are the ones the *Type* column shows:
 Criteria can be combined: all of them must match. `remove` also accepts
 `--dry-run` and `--yes`.
 
+### Adding nodes
+
+`add` takes one or more links, as the applications of each network share them,
+often as a QR code:
+
+| Network | Link |
+|---------|------|
+| Meshtastic | `https://meshtastic.org/v/#…` |
+| MeshCore | `meshcore://contact/add?name=…&public_key=…&type=…` |
+| MeshCore, a whole advert | `meshcore://` and hexadecimal digits |
+
+```bash
+mesh-node-manager add 'meshcore://contact/add?name=Ana&public_key=9cd8…65b1&type=1'
+```
+
+Always quote them: the shell gives `&`, `?` and `#` a meaning of its own.
+
+- A node the device already has is left as it is. Meshtastic ones are updated
+  if they were only partially known, or if the link has another key.
+- **Meshtastic** marks the nodes added as favorites, for them not to be the
+  first to go when it runs out of room (except on a device with the
+  `client-base` role). To remove one, unmark it first.
+- **MeshCore** shows as *last heard* the time a node was added, until it hears
+  from it.
+- Links to channels are not supported.
+
 ### Protected nodes
 
 Your own node, favorites and ignored nodes are never removed, not even with
@@ -213,6 +241,7 @@ mesh-node-manager clean -T companion -o 7d   # companions not heard for 7 days
 mesh-node-manager clean -u -o 7d -y          # unknown and older than 7 days, no prompt
 mesh-node-manager remove '!aabbccdd'         # one specific node
 mesh-node-manager favorite aabbccddeeff      # mark a favorite
+mesh-node-manager add 'meshcore://…'         # add a node from its link
 ```
 
 ### Reading the table
@@ -271,6 +300,7 @@ radios](https://meshctl.ogarcia.me/fakes.html) of both networks.
 | `src/meshcore.rs` | MeshCore session: contacts and commands |
 | `src/link.rs` | Serial ports and TCP |
 | `src/nodes.rs` | Pure selection and sorting logic |
+| `src/share.rs` | Links that share a node |
 | `src/display.rs` | The table and the panels |
 | `src/term.rs` | Colours, text width and diagnostics |
 | `src/i18n.rs` | Messages in each language |

@@ -15,6 +15,7 @@ heading-arguments = Arguments
 cmd-list = Show the device's nodes (default command)
 cmd-clean = Remove nodes by type, stale or partially known
 cmd-remove = Remove specific nodes
+cmd-add = Add nodes from the links that share them
 cmd-favorite = Mark nodes as favorites
 cmd-unfavorite = Remove nodes from favorites
 cmd-ignore = Ignore nodes (Meshtastic only)
@@ -28,6 +29,7 @@ help-unknown = Select partially-known nodes (no complete NodeInfo), in Meshtasti
 help-older-than = Select nodes not heard for longer than DURATION (e.g. 30m, 24h, 7d, 2w). When several selections are given, all must match
 help-include-never = With --older-than, also select nodes with no last-heard time
 help-nodes = Nodes. In Meshtastic, their id: !aabbccdd, 0xaabbccdd or a decimal number. In MeshCore, the start of their public key: aabbccddeeff
+help-links = Links that share a node, in quotes: https://meshtastic.org/v/#… for Meshtastic, or meshcore://… for MeshCore
 help-sort-by = Column to sort the table by
 help-reverse = Reverse the sort order (date: oldest first; text: Z→A)
 help-verbose = Increase verbosity (-v connection details, -vv debug output)
@@ -44,6 +46,7 @@ help-examples =
       mesh-node-manager clean -o 30d                 Remove nodes not heard for 30 days
       mesh-node-manager clean -T companion -o 7d     Remove companions not heard for 7 days
       mesh-node-manager remove '!aabbccdd'           Remove one specific node
+      mesh-node-manager add 'meshcore://…'           Add a node from the link that shares it
       mesh-node-manager unfavorite '!aabbccdd'       Unmark a favorite so that it can be removed
 
     Favorites and ignored nodes are never removed.
@@ -56,6 +59,8 @@ error-host = invalid host '{ $value }'; use e.g. 192.168.1.10 or 192.168.1.10:44
 error-mesh = invalid network '{ $value }'; use meshtastic or meshcore
 error-env-both = { $serial } and { $tcp } cannot be used together; unset one, or give --serial or --tcp
 error-node-id = invalid node '{ $value }'; use e.g. !aabbccdd (Meshtastic) or aabbccddeeff (MeshCore)
+error-link = it is not a link that shares a node: https://meshtastic.org/v/#… or meshcore://contact/add?…. Put it in quotes, as the shell gives & and # a meaning of its own
+error-link-channel = it is a link to channels, not to a node
 error-not-in-mesh = "{ $what }" does not exist in { $mesh }
 error-no-criterion = say which nodes to clean, with --type or --older-than
 
@@ -75,6 +80,8 @@ error-nodes-timeout = timed out waiting for the device's nodes
 error-connection-closed = the device closed the connection
 error-no-own-node = the device did not report its own node number
 error-rejected = the device rejected the request ({ $reason })
+error-link-mesh = the link of { $id } is of a { $mesh } node, but the device is a { $device } one; nothing was added
+error-key-verified = its key is marked as verified on the device, and the link has a different one
 error-set-time = Could not set the device time:
 error-clock-ahead = its clock is { $delta } ahead, and the firmware does not let it be set back
 time-set = Device clock set to the system time.
@@ -152,6 +159,16 @@ removed-unconfirmed = Removal of { $id } ({ $name }) sent, but not acknowledged
 remove-failed = Could not remove { $id }: { $error }
 result-one = { $removed } of { $count } node removed.
 result-other = { $removed } of { $count } nodes removed.
+
+## Adding
+
+added = Added { $id } ({ $name })
+add-updated = Updated { $id } ({ $name }), which the device already knew, with the data in the link
+add-already = { $id } ({ $name }) is already among the device's nodes.
+add-unconfirmed = { $id } ({ $name }) sent, but not acknowledged
+add-failed = Could not add { $id } ({ $name }): { $error }
+note-added-ignored = The link asks to ignore { $id }: use the unignore command to undo it.
+note-added-favorite = Meshtastic marks the nodes added this way as favorites, so that they are not dropped when it runs out of room. Use the unfavorite command to unmark them.
 
 ## Node flags
 

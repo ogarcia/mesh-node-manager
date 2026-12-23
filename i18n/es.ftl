@@ -15,6 +15,7 @@ heading-arguments = Argumentos
 cmd-list = Mostrar los nodos del dispositivo (orden por defecto)
 cmd-clean = Eliminar nodos por tipo, antiguos o parcialmente conocidos
 cmd-remove = Eliminar nodos concretos
+cmd-add = Añadir nodos a partir de los enlaces que los comparten
 cmd-favorite = Marcar nodos como favoritos
 cmd-unfavorite = Quitar nodos de favoritos
 cmd-ignore = Ignorar nodos (solo Meshtastic)
@@ -28,6 +29,7 @@ help-unknown = Seleccionar nodos parcialmente conocidos (sin NodeInfo completo),
 help-older-than = Seleccionar nodos que no se oyen desde hace más de DURATION (p. ej. 30m, 24h, 7d, 2w). Si se indican varias selecciones, deben cumplirse todas
 help-include-never = Con --older-than, seleccionar también los nodos sin hora de última escucha
 help-nodes = Nodos. En Meshtastic, su identificador: !aabbccdd, 0xaabbccdd o un número decimal. En MeshCore, el principio de su clave pública: aabbccddeeff
+help-links = Enlaces que comparten un nodo, entre comillas: https://meshtastic.org/v/#… en Meshtastic, o meshcore://… en MeshCore
 help-sort-by = Columna por la que ordenar la tabla
 help-reverse = Invertir el orden (fecha: los más antiguos primero; texto: Z→A)
 help-verbose = Aumentar el detalle (-v datos de conexión, -vv depuración)
@@ -44,6 +46,7 @@ help-examples =
       mesh-node-manager clean -o 30d                 Elimina los nodos que no se oyen desde hace 30 días
       mesh-node-manager clean -T companion -o 7d     Elimina los compañeros que no se oyen desde hace 7 días
       mesh-node-manager remove '!aabbccdd'           Elimina un nodo concreto
+      mesh-node-manager add 'meshcore://…'           Añade un nodo a partir del enlace que lo comparte
       mesh-node-manager unfavorite '!aabbccdd'       Quita un favorito para poder eliminarlo
 
     Los favoritos y los nodos ignorados nunca se eliminan.
@@ -56,6 +59,8 @@ error-host = host no válido '{ $value }'; usa p. ej. 192.168.1.10 o 192.168.1.1
 error-mesh = red no válida '{ $value }'; usa meshtastic o meshcore
 error-env-both = { $serial } y { $tcp } no pueden usarse a la vez; quita una o indica --serial o --tcp
 error-node-id = nodo no válido '{ $value }'; usa p. ej. !aabbccdd (Meshtastic) o aabbccddeeff (MeshCore)
+error-link = no es un enlace que comparta un nodo: https://meshtastic.org/v/#… o meshcore://contact/add?…. Ponlo entre comillas, porque & y # significan otra cosa para el intérprete de órdenes
+error-link-channel = es un enlace de canales, no de un nodo
 error-not-in-mesh = «{ $what }» no existe en { $mesh }
 error-no-criterion = indica qué nodos limpiar, con --type o --older-than
 
@@ -75,6 +80,8 @@ error-nodes-timeout = se agotó el tiempo esperando los nodos del dispositivo
 error-connection-closed = el dispositivo cerró la conexión
 error-no-own-node = el dispositivo no informó de su propio número de nodo
 error-rejected = el dispositivo rechazó la petición ({ $reason })
+error-link-mesh = el enlace de { $id } es de un nodo { $mesh }, pero el dispositivo es { $device }; no se ha añadido nada
+error-key-verified = su clave está marcada como verificada en el dispositivo, y la del enlace es otra
 error-set-time = No se pudo poner la hora del dispositivo:
 error-clock-ahead = su reloj va { $delta } adelantado, y el firmware no deja atrasarlo
 time-set = Reloj del dispositivo puesto en la hora del sistema.
@@ -152,6 +159,16 @@ removed-unconfirmed = Enviada la eliminación de { $id } ({ $name }), pero sin c
 remove-failed = No se pudo eliminar { $id }: { $error }
 result-one = { $removed } de { $count } nodo eliminado.
 result-other = { $removed } de { $count } nodos eliminados.
+
+## Alta de nodos
+
+added = Añadido { $id } ({ $name })
+add-updated = Actualizado { $id } ({ $name }), que el dispositivo ya conocía, con los datos del enlace
+add-already = { $id } ({ $name }) ya está entre los nodos del dispositivo.
+add-unconfirmed = Enviado { $id } ({ $name }), pero sin confirmar
+add-failed = No se pudo añadir { $id } ({ $name }): { $error }
+note-added-ignored = El enlace pide ignorar { $id }; la orden unignore lo deshace.
+note-added-favorite = Meshtastic marca como favoritos los nodos añadidos así, para no descartarlos cuando se queda sin sitio. La orden unfavorite les quita la marca.
 
 ## Marcas de nodo
 

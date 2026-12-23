@@ -9,6 +9,7 @@ mod link;
 mod meshcore;
 mod meshtastic;
 mod nodes;
+mod share;
 mod term;
 
 use std::io::{BufRead, Write};
@@ -18,8 +19,9 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use anyhow::{Result, anyhow};
 
 use cli::{Cli, Cmd, ConfirmArgs, ListArgs, ViewArgs};
-use device::{Device, Endpoint, Outcome, Target};
-use nodes::{Filter, Mesh, NodeFlag, NodeRef, Selection, Skip, human_delta};
+use device::{Added, Device, Endpoint, Outcome, Target};
+use nodes::{Filter, Mesh, NodeFlag, NodeRef, NodeType, Selection, Skip, human_delta};
+use share::SharedNode;
 use term::{paint, paint_err};
 
 fn main() -> ExitCode {
@@ -136,6 +138,7 @@ async fn execute(command: Cmd, device: &mut Device) -> Result<bool> {
             let selection = Selection::Explicit(args.nodes);
             remove_nodes(device, &selection, &ViewArgs::default(), &args.confirm).await
         }
+        Cmd::Add(args) => add_nodes(device, &args.links).await,
         Cmd::Favorite(args) => change_flag(device, Favorite, true, &args.nodes).await,
         Cmd::Unfavorite(args) => change_flag(device, Favorite, false, &args.nodes).await,
         Cmd::Ignore(args) => change_flag(device, Ignored, true, &args.nodes).await,
@@ -307,6 +310,82 @@ async fn remove_nodes(
             term::YELLOW
         },
     );
+    Ok(ok)
+}
+
+/// Add the nodes that links share.  Returns whether every one was added, or
+/// was there already.
+async fn add_nodes(device: &mut Device, links: &[SharedNode]) -> Result<bool> {
+    let mesh = device.mesh();
+    // Nothing is added if any is of the other network.
+    if let Some(node) = links.iter().find(|n| n.mesh() != mesh) {
+        return Err(anyhow!(fl!(
+            "error-link-mesh",
+            id = node.id(),
+            mesh = node.mesh(),
+            device = mesh
+        )));
+    }
+
+    let own = device.own();
+    let mut ok = true;
+    let mut favorites = false;
+    let mut seen = Vec::new();
+    for node in links {
+        let id = node.id();
+        if seen.contains(&id) {
+            continue;
+        }
+        seen.push(id);
+        if own.as_ref().is_some_and(|own| own.id == id) {
+            println!("{}", paint(fl!("skip-own", id = id), term::YELLOW));
+            continue;
+        }
+        let name = nodes::clean_name(node.name()).unwrap_or_else(|| "—".into());
+        let (outcome, message) = match device.add(node).await {
+            Ok(Added::New(outcome)) => (outcome, fl!("added", id = id, name = name)),
+            Ok(Added::Updated(outcome)) => (outcome, fl!("add-updated", id = id, name = name)),
+            Ok(Added::Already) => {
+                let message = fl!("add-already", id = id, name = name);
+                println!("{}", paint(message, term::YELLOW));
+                continue;
+            }
+            Err(e) => {
+                ok = false;
+                println!(
+                    "  {} {}",
+                    paint("✗", term::RED),
+                    fl!("add-failed", id = id, name = name, error = format!("{e:#}"))
+                );
+                continue;
+            }
+        };
+        match outcome {
+            Outcome::Confirmed => println!("  {} {message}", paint("✓", term::GREEN)),
+            Outcome::Unconfirmed => println!(
+                "  {} {}",
+                paint("?", term::YELLOW),
+                fl!("add-unconfirmed", id = id, name = name)
+            ),
+        }
+        if let SharedNode::Meshtastic(contact) = node {
+            if contact.should_ignore {
+                println!(
+                    "{}",
+                    paint(fl!("note-added-ignored", id = id), term::YELLOW)
+                );
+            } else {
+                favorites = true;
+            }
+        }
+    }
+    // The firmware does it for them not to be the first to go when it runs
+    // out of room, but in this role, where favorites mean something else.
+    let client_base = own.is_some_and(|own| own.kind == NodeType::ClientBase);
+    if favorites && !client_base {
+        println!();
+        println!("{}", paint(fl!("note-added-favorite"), term::YELLOW));
+    }
     Ok(ok)
 }
 

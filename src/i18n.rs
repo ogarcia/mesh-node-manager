@@ -151,6 +151,7 @@ mod tests {
         include_str!("meshcore.rs"),
         include_str!("meshtastic.rs"),
         include_str!("nodes.rs"),
+        include_str!("share.rs"),
     ];
 
     fn placeholders(text: &str) -> BTreeSet<&str> {

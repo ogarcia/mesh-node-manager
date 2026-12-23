@@ -19,11 +19,12 @@ use anyhow::{Result, anyhow, bail};
 use prost::Message;
 use tokio::time::Instant;
 
-use crate::device::Outcome;
+use crate::device::{Added, Outcome};
 use crate::link::{Framed, Framing, Link};
 use crate::nodes::{Node, NodeFlag, NodeId, NodeType, clean_name};
 use crate::{debug, fl, info};
 pub use frame::Frames;
+pub use protobufs::SharedContact;
 use protobufs::config::device_config::Role;
 use protobufs::{
     AdminMessage, Data, FromRadio, HardwareModel, MeshPacket, NodeInfo, PortNum, Routing, ToRadio,
@@ -78,6 +79,14 @@ impl Hello {
 /// Whether `payload` comes from a Meshtastic device.
 pub fn recognises(payload: &[u8]) -> bool {
     FromRadio::decode(payload).is_ok_and(|m| m.payload_variant.is_some())
+}
+
+/// Read a contact as links share it; `None` if it is not one the firmware
+/// would take.
+pub fn shared_contact(bytes: &[u8]) -> Option<SharedContact> {
+    let contact = SharedContact::decode(bytes).ok()?;
+    let key = &contact.user.as_ref()?.public_key;
+    (contact.node_num != 0 && matches!(key.len(), 0 | 32)).then_some(contact)
 }
 
 fn to_radio(variant: to_radio::PayloadVariant) -> Vec<u8> {
@@ -163,6 +172,31 @@ impl Radio {
     pub async fn remove(&mut self, num: u32) -> Result<Outcome> {
         self.request(admin_message::PayloadVariant::RemoveByNodenum(num))
             .await
+    }
+
+    /// Add a node, or complete what the device knows of it.
+    pub async fn add(&mut self, contact: &SharedContact) -> Result<Added> {
+        let known = self.nodes.get(&contact.node_num);
+        if let Some(node) = known
+            && let Some(user) = node.user.as_ref()
+        {
+            let key = contact.user.as_ref().map_or(&[][..], |u| &u.public_key);
+            if key.is_empty() || key == user.public_key {
+                return Ok(Added::Already);
+            }
+            // The firmware would not replace it, and would not say so.
+            if node.is_key_manually_verified && !contact.manually_verified {
+                bail!(fl!("error-key-verified"));
+            }
+        }
+        let added = if known.is_some() {
+            Added::Updated
+        } else {
+            Added::New
+        };
+        self.request(admin_message::PayloadVariant::AddContact(contact.clone()))
+            .await
+            .map(added)
     }
 
     pub async fn set_flag(&mut self, num: u32, flag: NodeFlag, on: bool) -> Result<Outcome> {
@@ -407,6 +441,59 @@ mod tests {
                 .unwrap();
         }
         AdminMessage::decode(data.payload.as_slice()).unwrap()
+    }
+
+    fn contact(num: u32, key: &[u8]) -> SharedContact {
+        SharedContact {
+            node_num: num,
+            user: Some(User {
+                long_name: "Ana".into(),
+                public_key: key.to_vec(),
+                ..Default::default()
+            }),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn shared_contacts_are_checked() {
+        let read = |c: SharedContact| shared_contact(&c.encode_to_vec());
+        for key in [&[][..], &[7; 32]] {
+            assert_eq!(read(contact(5, key)), Some(contact(5, key)));
+        }
+        assert_eq!(read(contact(5, &[7; 31])), None);
+        assert_eq!(read(contact(0, &[7; 32])), None);
+        assert_eq!(shared_contact(&[0xff]), None);
+    }
+
+    #[tokio::test]
+    async fn adds_or_completes_nodes() {
+        let (mut radio, mut device) = open(&Hello::new()).await;
+        let new = contact(9, &[7; 32]);
+        let (done, request) =
+            tokio::join!(radio.add(&new), answer(&mut device, routing::Error::None));
+        assert_eq!(done.unwrap(), Added::New(Outcome::Confirmed));
+        assert_eq!(
+            request.payload_variant,
+            Some(admin_message::PayloadVariant::AddContact(new.clone()))
+        );
+
+        // Known only by its number.
+        let partial = contact(2, &[]);
+        let (done, _) = tokio::join!(
+            radio.add(&partial),
+            answer(&mut device, routing::Error::None)
+        );
+        assert_eq!(done.unwrap(), Added::Updated(Outcome::Confirmed));
+
+        let mut known = info(9, Some(HardwareModel::Tbeam), 0);
+        known.user = new.user.clone();
+        known.is_key_manually_verified = true;
+        radio.nodes.insert(9, known);
+        for key in [&[][..], &[7; 32]] {
+            assert_eq!(radio.add(&contact(9, key)).await.unwrap(), Added::Already);
+        }
+        assert!(radio.add(&contact(9, &[8; 32])).await.is_err());
     }
 
     #[tokio::test]

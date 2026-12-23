@@ -7,11 +7,11 @@ use std::time::Duration;
 use anyhow::{Result, anyhow, bail};
 use tokio::time::Instant;
 
-use crate::device::Outcome;
+use crate::device::{Added, Outcome};
 use crate::link::{Framed, Framing, Link};
 use crate::nodes::{Node, NodeId, NodeType, clean_name};
 use crate::{debug, fl, info};
-pub use protocol::Frames;
+pub use protocol::{COMPANION, Frames, NewContact};
 use protocol::{Contact, Key, NOT_FOUND, Response, SelfInfo, command, error_name};
 
 pub const DEFAULT_TCP_PORT: u16 = 5000;
@@ -195,6 +195,28 @@ impl Radio {
             return Ok(Outcome::Confirmed);
         }
         Self::outcome(answer)
+    }
+
+    /// Add a contact, unless the device has it already: writing it again would
+    /// lose its route and its marks.
+    pub async fn add(&mut self, contact: &NewContact) -> Result<Added> {
+        if self.contacts.iter().any(|c| c.key() == contact.key) {
+            let answer = self
+                .ask(
+                    command::get_contact(&contact.key),
+                    |r| matches!(r, Response::Contact(c) if c.key() == contact.key),
+                )
+                .await?;
+            // A proxy such as coresplitter lists contacts its device no
+            // longer has.
+            if answer != Response::Error(NOT_FOUND) {
+                return Ok(Added::Already);
+            }
+        }
+        let answer = self
+            .try_ask(command::add_contact(contact), |r| *r == Response::Ok)
+            .await?;
+        Self::outcome(answer).map(Added::New)
     }
 
     /// Set or clear the favorite mark of a contact, which means writing it
@@ -396,6 +418,35 @@ mod tests {
             commands[7],
             with_code(0x09, &record(0xaa, 1, 0b0111, 0xff, "Ana"))
         );
+    }
+
+    #[tokio::test]
+    async fn adds_only_what_is_missing() {
+        let mut script = opening(NOW);
+        script.extend([
+            (0x09, vec![vec![0x00]]),
+            (
+                0x1e,
+                vec![with_code(0x03, &record(0xaa, 1, 0, 0xff, "Ana"))],
+            ),
+            // Listed, but no longer there.
+            (0x1e, vec![vec![0x01, NOT_FOUND]]),
+            (0x09, vec![vec![0x00]]),
+            (0x09, vec![vec![0x01, 3]]),
+        ]);
+        let (ours, mut theirs) = tokio::io::duplex(4096);
+        let device = tokio::spawn(async move { device(&mut theirs, script).await });
+        let mut radio = Radio::open(Link::new(ours), &self_info(), NOW)
+            .await
+            .unwrap();
+        let new = |first| NewContact::new([first; 32], 1, "Ana").unwrap();
+        let confirmed = Added::New(Outcome::Confirmed);
+        assert_eq!(radio.add(&new(1)).await.unwrap(), confirmed);
+        assert_eq!(radio.add(&new(0xaa)).await.unwrap(), Added::Already);
+        assert_eq!(radio.add(&new(0xbb)).await.unwrap(), confirmed);
+        let error = radio.add(&new(2)).await.unwrap_err().to_string();
+        assert!(error.contains("TABLE_FULL"));
+        device.await.unwrap();
     }
 
     #[tokio::test(start_paused = true)]

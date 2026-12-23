@@ -8,6 +8,7 @@ use tokio::time::{Instant, sleep};
 
 use crate::link::{Framing, Link};
 use crate::nodes::{Mesh, Node, NodeFlag, NodeId};
+use crate::share::SharedNode;
 use crate::{debug, fl, info, meshcore, meshtastic};
 
 /// Where to connect to.
@@ -34,6 +35,16 @@ pub enum Outcome {
     Confirmed,
     /// No answer came in time; it may have been done all the same.
     Unconfirmed,
+}
+
+/// What came of adding a node.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Added {
+    New(Outcome),
+    /// The device knew the node, but not all that the link says.
+    Updated(Outcome),
+    /// There was nothing to add.
+    Already,
 }
 
 /// Over serial, a device that restarts as the port is opened takes a while.
@@ -252,6 +263,22 @@ impl Device {
             (Device::Meshtastic(radio), NodeId::Meshtastic(num)) => radio.remove(*num).await,
             (Device::MeshCore(radio), NodeId::MeshCore(key)) => radio.remove(key).await,
             _ => unreachable!("ids come from the device itself"),
+        }
+    }
+
+    /// Add a node, which must be of the device's own network.
+    pub async fn add(&mut self, node: &SharedNode) -> Result<Added> {
+        match (self, node) {
+            (Device::Meshtastic(radio), SharedNode::Meshtastic(contact)) => {
+                radio.add(contact).await
+            }
+            (Device::MeshCore(radio), SharedNode::MeshCore(contact)) => radio.add(contact).await,
+            (device, node) => Err(anyhow!(fl!(
+                "error-link-mesh",
+                id = node.id(),
+                mesh = node.mesh(),
+                device = device.mesh()
+            ))),
         }
     }
 

@@ -13,6 +13,7 @@ use clap::{
 use crate::device::Target;
 use crate::fl;
 use crate::nodes::{Filter, Mesh, NodeRef, NodeType, SortKey};
+use crate::share::{LinkError, SharedNode};
 
 /// Environment variables that say what the connection options do not.
 const ENV_SERIAL: &str = "MESH_NODE_MANAGER_SERIAL";
@@ -58,6 +59,7 @@ pub enum Cmd {
     List(ListArgs),
     Clean(CleanArgs),
     Remove(RemoveArgs),
+    Add(AddArgs),
     Favorite(NodeArgs),
     Unfavorite(NodeArgs),
     Ignore(NodeArgs),
@@ -186,6 +188,12 @@ pub struct NodeArgs {
     pub nodes: Vec<NodeRef>,
 }
 
+#[derive(Args, Debug, Clone, PartialEq, Eq)]
+pub struct AddArgs {
+    #[arg(value_name = "LINK", required = true, num_args = 1.., value_parser = parse_link)]
+    pub links: Vec<SharedNode>,
+}
+
 impl Cli {
     pub fn target(&self) -> Target {
         match (&self.serial, &self.tcp) {
@@ -300,6 +308,7 @@ fn arg_help(id: &str) -> Option<(String, String)> {
         "dry_run" => (fl!("help-dry-run"), action),
         "yes" => (fl!("help-yes"), action),
         "nodes" => (fl!("help-nodes"), arguments),
+        "links" => (fl!("help-links"), arguments),
         _ => return None,
     })
 }
@@ -310,6 +319,7 @@ fn command_about(name: &str) -> String {
         "list" => fl!("cmd-list"),
         "clean" => fl!("cmd-clean"),
         "remove" => fl!("cmd-remove"),
+        "add" => fl!("cmd-add"),
         "favorite" => fl!("cmd-favorite"),
         "unfavorite" => fl!("cmd-unfavorite"),
         "ignore" => fl!("cmd-ignore"),
@@ -368,6 +378,13 @@ fn parse_node(value: &str) -> Result<NodeRef, String> {
     value
         .parse()
         .map_err(|()| fl!("error-node-id", value = value))
+}
+
+fn parse_link(value: &str) -> Result<SharedNode, String> {
+    value.parse().map_err(|e| match e {
+        LinkError::Channel => fl!("error-link-channel"),
+        LinkError::Invalid => fl!("error-link"),
+    })
 }
 
 #[cfg(test)]
@@ -544,6 +561,21 @@ mod tests {
         match cmd(&argv) {
             Cmd::Clean(c) => c,
             other => panic!("expected clean, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn add_takes_links() {
+        let link = format!(
+            "meshcore://contact/add?name=Ana&public_key={}",
+            "ab".repeat(32)
+        );
+        let Cmd::Add(args) = cmd(&["add", &link, &link]) else {
+            panic!("not add");
+        };
+        assert_eq!(args.links.len(), 2);
+        for args in [&["add"][..], &["add", "!aabbccdd"]] {
+            assert!(parse_from(args).is_err());
         }
     }
 
