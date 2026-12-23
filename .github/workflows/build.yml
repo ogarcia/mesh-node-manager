@@ -1,0 +1,120 @@
+name: Build
+
+# Checks the code and builds the static binaries. There are no numbered
+# versions: every push to master that changes them puts the new ones in place
+# of the old in a single release, `latest`, so that their links never change.
+on:
+  push:
+    branches: [master]
+    paths: &paths
+      - "src/**"
+      - "i18n/**"
+      - "protobufs/**"
+      - "Cargo.toml"
+      - "Cargo.lock"
+      - "build.rs"
+      - ".github/workflows/build.yml"
+  pull_request:
+    paths: *paths
+  workflow_dispatch:
+
+# In turn, so that an older build never replaces a newer one.
+concurrency:
+  group: build-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  CARGO_TERM_COLOR: always
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    name: Format / Clippy / Test
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@v2
+      - name: Format check
+        run: cargo fmt --check
+      - name: Clippy
+        run: cargo clippy --locked --all-targets -- -D warnings
+      - name: Test
+        run: cargo test --locked --no-fail-fast
+
+  build:
+    name: Binary (${{ matrix.arch }})
+    runs-on: ${{ matrix.os }}
+    # Nothing here is written in C, so the linker that comes with Rust is
+    # enough: no need for musl's own tools.
+    env:
+      CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_LINKER: rust-lld
+      CARGO_TARGET_AARCH64_UNKNOWN_LINUX_MUSL_LINKER: rust-lld
+    strategy:
+      matrix:
+        include:
+          - arch: amd64
+            os: ubuntu-latest
+            target: x86_64-unknown-linux-musl
+          - arch: aarch64
+            os: ubuntu-24.04-arm
+            target: aarch64-unknown-linux-musl
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: ${{ matrix.arch }}
+      - name: Build
+        run: cargo build --release --locked --target ${{ matrix.target }}
+      - name: Try it
+        shell: bash
+        run: |
+          mkdir dist
+          binary=dist/mesh-node-manager-linux-${{ matrix.arch }}
+          cp target/${{ matrix.target }}/release/mesh-node-manager "$binary"
+          "$binary" --version
+          file "$binary" | tee /dev/stderr | grep -qE 'static(ally|-pie) linked'
+      - uses: actions/upload-artifact@v7
+        with:
+          name: binary-${{ matrix.arch }}
+          path: dist/
+          if-no-files-found: error
+          retention-days: 7
+
+  publish:
+    name: Publish
+    needs: [check, build]
+    if: github.event_name != 'pull_request' && github.ref == 'refs/heads/master'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: binary-*
+          path: dist/
+          merge-multiple: true
+      - name: Replace the binaries of the release
+        shell: bash
+        run: |
+          (cd dist && sha256sum mesh-node-manager-* > SHA256SUMS)
+          notes="Static binaries for Linux, built from $GITHUB_SHA on $(date -u +%F). Each change to the code replaces them."
+          if gh release view latest > /dev/null 2>&1; then
+            gh api --silent -X PATCH "repos/$GH_REPO/git/refs/tags/latest" \
+              -f sha="$GITHUB_SHA" -F force=true
+            gh release upload latest dist/* --clobber
+            gh release edit latest --notes "$notes"
+          else
+            gh release create latest dist/* --target "$GITHUB_SHA" \
+              --title "Latest build" --notes "$notes"
+          fi

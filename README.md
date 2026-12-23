@@ -74,6 +74,20 @@ The MeshCore device keeps 14 nodes, out of 350 possible.
 
 ## Installation
 
+There are static binaries for Linux, which need nothing installed, built from
+the latest code:
+[amd64](https://github.com/ogarcia/mesh-node-manager/releases/download/latest/mesh-node-manager-linux-amd64)
+and
+[aarch64](https://github.com/ogarcia/mesh-node-manager/releases/download/latest/mesh-node-manager-linux-aarch64).
+
+```bash
+curl -fLo mesh-node-manager https://github.com/ogarcia/mesh-node-manager/releases/download/latest/mesh-node-manager-linux-amd64
+chmod +x mesh-node-manager
+./mesh-node-manager --help
+```
+
+### From source
+
 You need a recent stable Rust toolchain (edition 2024), and nothing else: the
 Meshtastic protobufs are compiled without `protoc`.
 
